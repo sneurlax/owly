@@ -760,6 +760,18 @@ fn a_pulled_dongle_is_unplugged() {
 }
 
 #[test]
+fn transfers_that_went_with_the_dongle_are_not_waited_for() {
+    let (sim, mut radio) = running();
+    let now = sim.state().now;
+    sim.state().loses_transfers = true;
+    sim.state().pulled = Some(now);
+    let failed = poll(&mut radio);
+    assert!(matches!(failed, Poll::Ready(Err(Error::Unplugged))));
+    drop(radio);
+    assert!(sim.state().now - now < ms(700));
+}
+
+#[test]
 fn dropping_it_stops_the_chip() {
     // One that does as it's told, one that stays busy, and one that's gone.
     for (busy, pulled) in [(false, false), (true, false), (false, true)] {
@@ -864,5 +876,21 @@ fn an_error_says_what_kind_it_is() {
     assert_eq!(io::Error::from(e).kind(), io::ErrorKind::NotConnected);
     let e = io::Error::from(Error::Unplugged);
     assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+    // Plugging it in again doesn't help against ENOMEM.
+    if cfg!(target_os = "linux") {
+        for (n, memory) in [(12, true), (5, false)] {
+            let source = TransferError::Unknown(n);
+            let [start, what] = ["stopping the chip", "sending"];
+            let start = Error::Start {
+                step: start,
+                source,
+            }
+            .to_string();
+            assert_eq!(start.contains("usbfs_memory_mb"), memory);
+            assert_eq!(start.contains("plugging"), !memory);
+            let failed = Error::Failed { what, source }.to_string();
+            assert_eq!(failed.contains("usbfs_memory_mb"), memory);
+        }
+    }
     assert!(matches!(e.downcast(), Ok(Error::Unplugged)));
 }
