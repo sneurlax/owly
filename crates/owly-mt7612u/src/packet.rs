@@ -151,6 +151,7 @@ pub(crate) fn receive(transfer: &[u8], rssi_correction: [i8; 2]) -> Option<Recei
         } else {
             None
         },
+        received_at: None,
     })
 }
 

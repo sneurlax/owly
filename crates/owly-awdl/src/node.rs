@@ -33,6 +33,14 @@ pub enum Input<'a> {
         rssi: Option<i8>,
         bytes: &'a [u8],
     },
+    /// A frame the radio received at `rx_time` that reaches the node at `now`,
+    /// after a bus or queue between them.
+    FrameAt {
+        now: Time,
+        rx_time: Time,
+        rssi: Option<i8>,
+        bytes: &'a [u8],
+    },
     /// The timer the node last asked for expired; or just the time now.
     Timer(Time),
     /// A packet the IP stack wants sent.
@@ -267,6 +275,9 @@ pub struct Node {
     /// When to look for frames that have waited too long for one before
     /// them.
     next_gap: Option<Time>,
+    /// The receive time of the last sync frame applied from the current sync
+    /// peer, so an older frame arriving late doesn't pull the clock back.
+    last_sync_rx: Option<Time>,
     stats: Stats,
 }
 
@@ -292,6 +303,7 @@ impl Node {
             resume: None,
             no_overlap: None,
             next_gap: None,
+            last_sync_rx: None,
             stats: Stats::default(),
         }
     }
@@ -306,8 +318,18 @@ impl Node {
                 rssi,
                 bytes,
             } => {
-                self.receive(rx_time, rssi, bytes, &mut out);
+                self.receive(rx_time, rx_time, rssi, bytes, &mut out);
                 rx_time
+            }
+            Input::FrameAt {
+                now,
+                rx_time,
+                rssi,
+                bytes,
+            } => {
+                let now = now.max(rx_time);
+                self.receive(now, rx_time, rssi, bytes, &mut out);
+                now
             }
             Input::Timer(now) => now,
             Input::Outbound { now, packet } => {
@@ -414,7 +436,14 @@ impl Node {
         self.cfg.radio.presence == Presence::Fixed
     }
 
-    fn receive(&mut self, now: Time, rssi: Option<i8>, bytes: &[u8], out: &mut Vec<Action>) {
+    fn receive(
+        &mut self,
+        now: Time,
+        rx_time: Time,
+        rssi: Option<i8>,
+        bytes: &[u8],
+        out: &mut Vec<Action>,
+    ) {
         let parsed = match frame::parse(bytes) {
             Ok(p) => p,
             Err(_) => {
@@ -429,7 +458,7 @@ impl Node {
                 tlvs,
                 ..
             } if header.src != self.cfg.addr => {
-                self.rx_action(now, rssi, header.src, subtype, tlvs, out)
+                self.rx_action(now, rx_time, rssi, header.src, subtype, tlvs, out)
             }
             Received::AddBaRequest {
                 header,
@@ -482,9 +511,11 @@ impl Node {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rx_action(
         &mut self,
         now: Time,
+        rx_time: Time,
         rssi: Option<i8>,
         src: MacAddr,
         subtype: u8,
@@ -520,10 +551,11 @@ impl Node {
         let up = peer.absorb(&advert, subtype == frame::subtype::MIF);
         if let Some(s) = advert.sync {
             peer.sync_offset_us =
-                Some(self.clock.error_tu(now, s.next_tu, s.aw_counter) * TU as i64);
+                Some(self.clock.error_tu(rx_time, s.next_tu, s.aw_counter) * TU as i64);
             // AWDL-7: follow the master's schedule.
-            if ours {
-                self.clock.update(now, s.next_tu, s.aw_counter);
+            if ours && self.last_sync_rx.is_none_or(|prev| rx_time >= prev) {
+                self.clock.update(rx_time, s.next_tu, s.aw_counter);
+                self.last_sync_rx = Some(rx_time);
             }
         }
         if up {
@@ -829,11 +861,15 @@ impl Node {
         self.multicast.retain(|q| !expired(q, PACKET_EXPIRY_US));
         self.stats.dropped_expired += (before - self.unicast.len() - self.multicast.len()) as u64;
         self.held.retain(|q| !expired(q, SYN_HOLD_US));
+        let prev_sync = self.election.sync;
         let ranking = self.cfg.radio.presence.ranking();
         self.election.run(
             self.peers.values().filter(|p| p.valid).map(|p| &p.election),
             ranking,
         );
+        if self.election.sync != prev_sync {
+            self.last_sync_rx = None;
+        }
         self.adopt_sequence();
     }
 
