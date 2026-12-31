@@ -39,6 +39,7 @@ pub mod frame;
 pub mod ip;
 mod node;
 pub mod peer;
+mod queue;
 pub mod rate;
 mod reorder;
 pub mod sync;
